@@ -1,0 +1,2 @@
+azure-identity>=1.14,<2
+azure-storage-blob>=12.10,<13

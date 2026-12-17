@@ -15,8 +15,14 @@ GREEN='\033[0;32m'
 NC='\033[0m' # No Color
 
 # Test cache directory (isolated from real cache)
-export BLOBCAT_CACHE_DIR=$(mktemp -d)
-trap "rm -rf '$BLOBCAT_CACHE_DIR'" EXIT
+TEST_DIR=$(mktemp -d) || exit 1
+trap 'rm -rf -- "$TEST_DIR"' EXIT
+export BLOBCAT_CACHE_DIR="$TEST_DIR/cache"
+mkdir "$BLOBCAT_CACHE_DIR"
+# Never use the developer's Azure login in parsing tests.
+printf '#!/bin/bash\nexit 0\n' > "$TEST_DIR/az"
+chmod +x "$TEST_DIR/az"
+export PATH="$TEST_DIR:$PATH" BLOBCAT_BACKEND=bash
 
 # Test helper functions
 pass() {
@@ -63,6 +69,7 @@ test_help_shows_all_options() {
     echo "$output" | grep -q "\-p\|--path" || missing="$missing --path"
     echo "$output" | grep -q "\-n\|--max" || missing="$missing --max"
     echo "$output" | grep -q "\-j\|--jobs" || missing="$missing --jobs"
+    echo "$output" | grep -q -- "--debug" || missing="$missing --debug"
     echo "$output" | grep -q "\--no-cache" || missing="$missing --no-cache"
     echo "$output" | grep -q "\--cache-clean" || missing="$missing --cache-clean"
     echo "$output" | grep -q "\--cache-info" || missing="$missing --cache-info"
