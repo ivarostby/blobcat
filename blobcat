@@ -12,6 +12,7 @@ MAX_FILES=""
 PARALLEL_JOBS=8
 SMALL_FILE_THRESHOLD=102400  # 100KB in bytes
 NO_CACHE=false
+DEBUG=false
 CACHE_CLEAN=false
 CACHE_INFO=false
 
@@ -21,7 +22,7 @@ BACKEND="${BLOBCAT_BACKEND:-auto}"
 
 usage() {
     cat <<EOF
-Usage: blobcat -a ACCOUNT -c CONTAINER -p PATH [-n MAX] [-j JOBS] [--backend auto|python|bash]
+Usage: blobcat -a ACCOUNT -c CONTAINER -p PATH [-n MAX] [-j JOBS] [--backend auto|python|bash] [--debug]
        blobcat --cache-clean
        blobcat --cache-info
 
@@ -37,6 +38,7 @@ Optional arguments:
   -j, --jobs        Parallel download jobs (default: 8, only for small files)
   --backend         auto (prefer Python), python, or bash
   --no-cache        Bypass local cache, always download
+  -d, --debug       Show backend, progress and cache statistics on stderr
   -h, --help        Show this help message
 
 Cache management:
@@ -96,6 +98,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --no-cache)
             NO_CACHE=true
+            shift
+            ;;
+        -d|--debug)
+            DEBUG=true
             shift
             ;;
         --cache-clean)
@@ -177,6 +183,18 @@ if ! command -v az &> /dev/null; then
     exit 1
 fi
 
+debug() {
+    if [[ "$DEBUG" == true ]]; then
+        printf '[blobcat +%ds] %s\n' "$SECONDS" "$*" >&2
+    fi
+}
+
+if [[ "$DEBUG" == true ]]; then
+    cache_mode=enabled
+    if [[ "$NO_CACHE" == true ]]; then cache_mode=bypassed; fi
+    debug "requested=$BACKEND jobs=$PARALLEL_JOBS limit=${MAX_FILES:-all} cache=$cache_mode"
+fi
+
 # Keep the shell script usable on its own. Resolve symlinks for PATH installs.
 if [[ "$BACKEND" != bash ]]; then
     script="${BASH_SOURCE[0]}"
@@ -194,58 +212,74 @@ if [[ "$BACKEND" != bash ]]; then
         # Only missing imports return 78. Never retry after an Azure or output error.
         status=0
         "$python" "$dir/blobcat.py" "$ACCOUNT" "$CONTAINER" "$PATH_PREFIX" \
-            "$MAX_FILES" "$PARALLEL_JOBS" "$NO_CACHE" "$CACHE_DIR" || status=$?
+            "$MAX_FILES" "$PARALLEL_JOBS" "$NO_CACHE" "$CACHE_DIR" "$DEBUG" || status=$?
         if [[ $status -ne 78 ]]; then exit "$status"; fi
     fi
     if [[ "$BACKEND" == python ]]; then
         echo "Error: Python backend requires blobcat.py, Python 3, azure-identity and azure-storage-blob. See README or use --backend bash." >&2
         exit 1
     fi
+    debug "Python backend unavailable, falling back to Bash"
 fi
 
-# Bash fallback. Keep warnings out of the tab-separated listing.
-if ! BLOBS=$(az storage blob list --account-name "$ACCOUNT" --container-name "$CONTAINER" \
-    --prefix "$PATH_PREFIX" --auth-mode login --num-results "${MAX_FILES:-*}" \
-    --query '[].[name,properties.contentLength]' --output tsv --only-show-errors); then
-    exit 1
-fi
-if [[ -z "$BLOBS" ]]; then
-    echo "No files found in path: $PATH_PREFIX" >&2
-    exit 0
-fi
-
+# Bash fallback.
+debug "backend=bash"
 workdir=$(mktemp -d)
 trap 'rm -rf -- "$workdir"' EXIT
 
 download() {
-    local name=$1 destination=$2
-    mkdir -p -- "${destination%/*}"
     az storage blob download --account-name "$ACCOUNT" --container-name "$CONTAINER" \
-        --name "$name" --auth-mode login --file "$workdir/$3.part" \
-        --no-progress --only-show-errors --output none || return 1
-    mv -- "$workdir/$3.part" "$destination"
+        --name "$1" --auth-mode login --file "$workdir/$2.part" \
+        --no-progress --only-show-errors --output none
 }
 
 # Download a bounded batch in parallel. Only the parent writes to stdout.
 names=()
 files=()
 pids=()
+streamed=0
+hits=0
+skipped=0
+last_report=0
+report() {
+    debug "$1 streamed=$streamed cached=$hits downloaded=$((streamed - hits)) skipped_dirs=$skipped"
+    last_report=$SECONDS
+}
+
 flush_batch() {
-    local i pid failed=0
+    local i pid path failed=0 cached
+    if [[ "$DEBUG" == true && ${#names[@]} -gt 0 ]] && ((streamed == 0 || SECONDS - last_report >= 5)); then
+        report "batch files=${#names[@]} downloads=${#pids[@]}"
+    fi
     for pid in "${pids[@]}"; do
         wait "$pid" || failed=1
     done
     if ((failed)); then return 1; fi
     for i in "${!names[@]}"; do
-        BLOBCAT_NAME="${names[i]##*/}" awk '{print ENVIRON["BLOBCAT_NAME"] ":" $0}' < "${files[i]}"
+        path=${files[i]}
+        cached=1
+        if [[ -f "$workdir/$i.part" ]]; then
+            cached=0
+            # Publish serially. A cache file may block a directory or vice versa.
+            if [[ -d "$path" ]] || ! mkdir -p -- "${path%/*}" 2>/dev/null; then
+                path="$workdir/$i"
+            fi
+            mv -- "$workdir/$i.part" "$path"
+        fi
+        BLOBCAT_NAME="${names[i]##*/}" awk '{print ENVIRON["BLOBCAT_NAME"] ":" $0}' < "$path"
+        if [[ "$DEBUG" == true ]]; then
+            hits=$((hits + cached))
+            ((++streamed))
+            if ((streamed == 1 || SECONDS - last_report >= 5)); then report progress; fi
+        fi
     done
     names=()
     files=()
     pids=()
 }
 
-count=0
-while IFS=$'\t' read -r name size; do
+queue_blob() {
+    local name=$1 size=$2 index path
     if [[ ! "$size" =~ ^[0-9]+$ ]]; then
         echo "Error: Invalid blob listing for $name" >&2
         exit 1
@@ -257,14 +291,49 @@ while IFS=$'\t' read -r name size; do
         path="$workdir/$index"
     fi
     if [[ "$path" == "$workdir/$index" || ! -f "$path" ]]; then
-        download "$name" "$path" "$index" &
+        download "$name" "$index" &
         pids+=("$!")
     fi
     names+=("$name")
     files+=("$path")
-    ((++count))
     if ((size >= SMALL_FILE_THRESHOLD || ${#names[@]} >= PARALLEL_JOBS)); then flush_batch; fi
-    if [[ -n "$MAX_FILES" && $count -ge $MAX_FILES ]]; then break; fi
-done <<< "$BLOBS"
+}
+
+# A page can contain directory markers. Follow the continuation token until
+# we have enough actual files, including when -n 1 only returned a directory.
+count=0
+page=0
+page_args=()
+while :; do
+    ((++page))
+    debug "listing page=$page"
+    page_size='*'
+    if [[ -n "$MAX_FILES" ]]; then page_size=$((MAX_FILES - count)); fi
+    blobs=$(az storage blob list --account-name "$ACCOUNT" --container-name "$CONTAINER" \
+        --prefix "$PATH_PREFIX" --auth-mode login --num-results "$page_size" \
+        --include m --show-next-marker "${page_args[@]}" --only-show-errors \
+        --query '[].[name,properties.contentLength,metadata.hdi_isfolder,nextMarker]' --output tsv)
+    [[ -n "$blobs" ]] || break
+    page_args=()
+    while IFS=$'\t' read -r name size folder marker; do
+        if [[ "$size" == None && -n "$marker" && "$marker" != None ]]; then
+            page_args=(--marker "$marker")
+            continue
+        fi
+        if [[ "$folder" == [Tt][Rr][Uu][Ee] ]]; then
+            ((++skipped))
+            continue
+        fi
+        queue_blob "$name" "$size"
+        ((++count))
+        if [[ -n "$MAX_FILES" && $count -ge $MAX_FILES ]]; then break 2; fi
+    done <<< "$blobs"
+    ((${#page_args[@]})) || break
+done
 flush_batch
-echo "Streamed $count files (bash)" >&2
+if [[ "$DEBUG" == true ]]; then report done; fi
+if ((count)); then
+    echo "Streamed $count files (bash)" >&2
+else
+    echo "No files found in path: $PATH_PREFIX" >&2
+fi

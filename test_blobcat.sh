@@ -69,6 +69,7 @@ test_help_shows_all_options() {
     echo "$output" | grep -q "\-p\|--path" || missing="$missing --path"
     echo "$output" | grep -q "\-n\|--max" || missing="$missing --max"
     echo "$output" | grep -q "\-j\|--jobs" || missing="$missing --jobs"
+    echo "$output" | grep -q -- "--debug" || missing="$missing --debug"
     echo "$output" | grep -q "\--no-cache" || missing="$missing --no-cache"
     echo "$output" | grep -q "\--cache-clean" || missing="$missing --cache-clean"
     echo "$output" | grep -q "\--cache-info" || missing="$missing --cache-info"

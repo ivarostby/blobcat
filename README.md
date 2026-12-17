@@ -62,6 +62,9 @@ blobcat -a <account> -c <container> -p <path> -n 10
 # Grep for something
 blobcat -a <account> -c <container> -p <path> | grep "needle"
 
+# Show progress even when grep has no matches
+blobcat -a <account> -c <container> -p <path> --debug | grep "needle"
+
 # Find which file contains an error
 blobcat -a <account> -c <container> -p <path> | grep "ERROR"
 # Output: 2025-12-18_abc123.json:{"level":"ERROR","message":"..."}
@@ -80,6 +83,7 @@ blobcat -a <account> -c <container> -p <path> --no-cache
 | `-n` | `--max` | Max files to stream |
 | `-j` | `--jobs` | Parallel download workers (default: 8) |
 | | `--backend` | `auto` (default), `python`, or `bash` |
+| `-d` | `--debug` | Show elapsed time, backend, listing and cache progress on stderr |
 | | `--no-cache` | Bypass local cache |
 | | `--cache-info` | Show cache statistics |
 | | `--cache-clean` | Remove all cached files |
@@ -87,7 +91,19 @@ blobcat -a <account> -c <container> -p <path> --no-cache
 
 ## How it works
 
-Blobcat lists blobs matching the path prefix and applies `-n` when listing. The Python backend reads pages on demand. Both backends write complete lines in listing order, prefixed with the filename. A final count and the backend used go to stderr. Only file content with prefixes goes to stdout.
+Blobcat lists blobs matching the path prefix. It skips Azure Data Lake directory markers before counting files toward `-n`. Use a trailing slash to restrict a prefix like `events/12/` to that folder and its descendants.
+
+The Python backend reads pages on demand. Both backends write complete lines in listing order, prefixed with the filename. A final count and the backend used go to stderr. Only file content with prefixes goes to stdout.
+
+### Following a long search
+
+Use `--debug` to see which backend is running and how many files it has streamed. The `cached` and `downloaded` counts describe files already streamed. Directory markers appear separately as `skipped_dirs`.
+
+```text
+[blobcat +5.0s] listing streamed=4992 cached=4000 downloaded=992 skipped_dirs=1
+```
+
+Python reports every five seconds, including while waiting for Azure or writing output. A status line may include the current blob name. Bash reports listing requests and updates the counts about every five seconds as files finish. To save the diagnostics separately, place `2>blobcat.log` before the pipe to `grep`.
 
 ## Caching
 
@@ -105,6 +121,8 @@ export BLOBCAT_CACHE_DIR=/tmp/blobcat-cache
 ```
 
 Both backends share the same cache. Files stay cached until you run `--cache-clean`. If a blob changes under the same name, use `--no-cache` to read the current version without updating the cache.
+
+If a blob's cache path conflicts with an existing file or directory, blobcat streams that blob using a temporary file and leaves the existing cache entry alone.
 
 ## Parallel Downloads
 
