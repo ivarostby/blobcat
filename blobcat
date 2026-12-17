@@ -17,11 +17,11 @@ CACHE_INFO=false
 
 # Cache configuration
 CACHE_DIR="${BLOBCAT_CACHE_DIR:-$HOME/.cache/blobcat}"
-REGISTRY_FILE="$CACHE_DIR/registry.tsv"
+BACKEND="${BLOBCAT_BACKEND:-auto}"
 
 usage() {
     cat <<EOF
-Usage: blobcat -a ACCOUNT -c CONTAINER -p PATH [-n MAX] [-j JOBS]
+Usage: blobcat -a ACCOUNT -c CONTAINER -p PATH [-n MAX] [-j JOBS] [--backend auto|python|bash]
        blobcat --cache-clean
        blobcat --cache-info
 
@@ -35,6 +35,7 @@ Required arguments:
 Optional arguments:
   -n, --max         Maximum number of files to stream
   -j, --jobs        Parallel download jobs (default: 8, only for small files)
+  --backend         auto (prefer Python), python, or bash
   --no-cache        Bypass local cache, always download
   -h, --help        Show this help message
 
@@ -50,6 +51,7 @@ Examples:
   blobcat --cache-clean
 
 Environment variables:
+  BLOBCAT_BACKEND     Default backend (auto, python, bash)
   BLOBCAT_CACHE_DIR   Override default cache directory (~/.cache/blobcat)
 
 Requirements:
@@ -57,170 +59,21 @@ Requirements:
 EOF
 }
 
-# ============================================================================
-# Cache Functions
-# ============================================================================
-
-init_cache() {
-    mkdir -p "$CACHE_DIR"
-    if [[ ! -f "$REGISTRY_FILE" ]]; then
-        # Create registry with header
-        echo -e "account\tcontainer\tblob\tsize\tcached_at\tlocal_path" > "$REGISTRY_FILE"
-    fi
-}
-
-get_cache_path() {
-    local account="$1"
-    local container="$2"
-    local blob="$3"
-    echo "$CACHE_DIR/blobs/$account/$container/$blob"
-}
-
-cache_lookup() {
-    local account="$1"
-    local container="$2"
-    local blob="$3"
-    local cache_path
-    cache_path=$(get_cache_path "$account" "$container" "$blob")
-    
-    if [[ -f "$cache_path" ]]; then
-        echo "$cache_path"
-        return 0
-    fi
-    return 1
-}
-
-cache_store() {
-    local account="$1"
-    local container="$2"
-    local blob="$3"
-    local size="$4"
-    local source_file="$5"
-    local cache_path
-    cache_path=$(get_cache_path "$account" "$container" "$blob")
-    
-    # Create directory structure
-    mkdir -p "$(dirname "$cache_path")"
-    
-    # Copy file to cache
-    cp "$source_file" "$cache_path"
-    
-    # Update registry (append)
-    local now
-    now=$(date -Iseconds)
-    echo -e "${account}\t${container}\t${blob}\t${size}\t${now}\t${cache_path}" >> "$REGISTRY_FILE"
-}
-
-do_cache_clean() {
-    if [[ -d "$CACHE_DIR" ]]; then
-        local size
-        size=$(du -sh "$CACHE_DIR" 2>/dev/null | cut -f1 || echo "0")
-        rm -rf "$CACHE_DIR"
-        echo "Removed cache directory: $CACHE_DIR ($size)"
-    else
-        echo "Cache directory does not exist: $CACHE_DIR"
-    fi
-}
-
-do_cache_info() {
-    if [[ ! -d "$CACHE_DIR" ]]; then
-        echo "Cache directory: $CACHE_DIR (does not exist)"
-        echo "Cached files: 0"
-        echo "Total size: 0"
-        return
-    fi
-    
-    local total_size
-    total_size=$(du -sh "$CACHE_DIR" 2>/dev/null | cut -f1 || echo "0")
-    
-    local file_count=0
-    if [[ -d "$CACHE_DIR/blobs" ]]; then
-        file_count=$(find "$CACHE_DIR/blobs" -type f 2>/dev/null | wc -l || echo "0")
-    fi
-    
-    local registry_entries=0
-    if [[ -f "$REGISTRY_FILE" ]]; then
-        registry_entries=$(($(wc -l < "$REGISTRY_FILE") - 1))  # Subtract header
-        [[ $registry_entries -lt 0 ]] && registry_entries=0
-    fi
-    
-    echo "Cache directory: $CACHE_DIR"
-    echo "Cached files: $file_count"
-    echo "Registry entries: $registry_entries"
-    echo "Total size: $total_size"
-}
-
-# ============================================================================
-# Download Functions
-# ============================================================================
-
-# Download a single blob and output with filename prefix
-# Used by both sequential and parallel modes
-# Arguments: account container blob size tmpdir [use_cache]
-download_and_output() {
-    local account="$1"
-    local container="$2"
-    local blob="$3"
-    local size="$4"
-    local tmpdir="$5"
-    local use_cache="${6:-true}"
-    
-    local filename
-    filename=$(basename "$blob")
-    local tmpfile="$tmpdir/$$.$RANDOM"
-    local cached_path=""
-    
-    # Check cache first
-    if [[ "$use_cache" == "true" ]]; then
-        if cached_path=$(cache_lookup "$account" "$container" "$blob"); then
-            # Output from cache
-            sed "s/^/${filename}:/" "$cached_path"
-            [[ -s "$cached_path" ]] && [[ $(tail -c1 "$cached_path" | wc -l) -eq 0 ]] && echo
-            return 0
-        fi
-    fi
-    
-    # Download to temp file
-    if ! az storage blob download \
-        --account-name "$account" \
-        --container-name "$container" \
-        --name "$blob" \
-        --auth-mode login \
-        --file "$tmpfile" \
-        --no-progress \
-        --output none 2>/dev/null; then
-        echo "Warning: Failed to download $blob" >&2
-        rm -f "$tmpfile"
-        return 1
-    fi
-    
-    # Store in cache
-    if [[ "$use_cache" == "true" ]]; then
-        cache_store "$account" "$container" "$blob" "$size" "$tmpfile"
-    fi
-    
-    # Output with filename prefix
-    sed "s/^/${filename}:/" "$tmpfile"
-    
-    # Ensure newline after each file
-    [[ -s "$tmpfile" ]] && [[ $(tail -c1 "$tmpfile" | wc -l) -eq 0 ]] && echo
-    
-    rm -f "$tmpfile"
-}
-
-# Export function for xargs subshell
-export -f download_and_output
-export -f cache_lookup
-export -f cache_store
-export -f get_cache_path
-
-# ============================================================================
-# Main Logic
-# ============================================================================
-
 # Parse arguments
 while [[ $# -gt 0 ]]; do
     case $1 in
+        -a|--account|-c|--container|-p|--path|-n|--max|-j|--jobs|--backend)
+            if [[ $# -lt 2 || -z $2 ]]; then
+                echo "Error: $1 requires a value" >&2
+                exit 2
+            fi
+            ;;
+    esac
+    case $1 in
+        --backend)
+            BACKEND="$2"
+            shift 2
+            ;;
         -a|--account)
             ACCOUNT="$2"
             shift 2
@@ -265,15 +118,34 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# Handle cache management commands
-if [[ "$CACHE_CLEAN" == "true" ]]; then
-    do_cache_clean
+# Cache management works without Azure or Python.
+if [[ "$CACHE_CLEAN" == true ]]; then
+    rm -rf -- "$CACHE_DIR/blobs"
+    rm -f -- "$CACHE_DIR/registry.tsv"  # Older releases kept a registry.
+    rmdir -- "$CACHE_DIR" 2>/dev/null || true
+    echo "Cleared blobcat cache in $CACHE_DIR"
     exit 0
 fi
 
-if [[ "$CACHE_INFO" == "true" ]]; then
-    do_cache_info
+if [[ "$CACHE_INFO" == true ]]; then
+    echo "Cache directory: $CACHE_DIR"
+    if [[ -d "$CACHE_DIR/blobs" ]]; then
+        echo "Cached files: $(find "$CACHE_DIR/blobs" -type f | wc -l)"
+        echo "Total size: $(du -sh "$CACHE_DIR/blobs" | cut -f1)"
+    else
+        echo "Cached files: 0"
+        echo "Total size: 0"
+    fi
     exit 0
+fi
+
+case "$BACKEND" in
+    auto|python|bash) ;;
+    *) echo "Error: --backend must be auto, python, or bash" >&2; exit 2 ;;
+esac
+if [[ ! $PARALLEL_JOBS =~ ^[1-9][0-9]*$ || ! ${MAX_FILES:-1} =~ ^[1-9][0-9]*$ ]]; then
+    echo "Error: --max and --jobs must be positive integers" >&2
+    exit 2
 fi
 
 # Validate required arguments for streaming mode
@@ -292,6 +164,12 @@ if [[ -z "$PATH_PREFIX" ]]; then
     exit 1
 fi
 
+# The account becomes a hostname and both names become cache path components.
+if [[ ! "$ACCOUNT" =~ ^[a-zA-Z0-9-]+$ || "$CONTAINER" == */* || "$CONTAINER" == . || "$CONTAINER" == .. ]]; then
+    echo "Error: provide account and container names, not URLs or paths" >&2
+    exit 2
+fi
+
 # Check Azure CLI is installed
 if ! command -v az &> /dev/null; then
     echo "Error: Azure CLI (az) is not installed" >&2
@@ -299,108 +177,94 @@ if ! command -v az &> /dev/null; then
     exit 1
 fi
 
-# Check Azure CLI is logged in
-if ! az account show &> /dev/null; then
-    echo "Error: Not logged in to Azure CLI" >&2
-    echo "Run 'az login' to authenticate" >&2
+# Keep the shell script usable on its own. Resolve symlinks for PATH installs.
+if [[ "$BACKEND" != bash ]]; then
+    script="${BASH_SOURCE[0]}"
+    while [[ -L "$script" ]]; do
+        target=$(readlink "$script")
+        [[ "$target" == /* ]] || target="$(dirname "$script")/$target"
+        script="$target"
+    done
+    dir=$(dirname "$script")
+    python=python3
+    if [[ -x "$dir/.venv/bin/python" ]]; then
+        python="$dir/.venv/bin/python"
+    fi
+    if [[ -f "$dir/blobcat.py" ]] && command -v "$python" >/dev/null; then
+        # Only missing imports return 78. Never retry after an Azure or output error.
+        status=0
+        "$python" "$dir/blobcat.py" "$ACCOUNT" "$CONTAINER" "$PATH_PREFIX" \
+            "$MAX_FILES" "$PARALLEL_JOBS" "$NO_CACHE" "$CACHE_DIR" || status=$?
+        if [[ $status -ne 78 ]]; then exit "$status"; fi
+    fi
+    if [[ "$BACKEND" == python ]]; then
+        echo "Error: Python backend requires blobcat.py, Python 3, azure-identity and azure-storage-blob. See README or use --backend bash." >&2
+        exit 1
+    fi
+fi
+
+# Bash fallback. Keep warnings out of the tab-separated listing.
+if ! BLOBS=$(az storage blob list --account-name "$ACCOUNT" --container-name "$CONTAINER" \
+    --prefix "$PATH_PREFIX" --auth-mode login --num-results "${MAX_FILES:-*}" \
+    --query '[].[name,properties.contentLength]' --output tsv --only-show-errors); then
     exit 1
 fi
-
-# Initialize cache
-if [[ "$NO_CACHE" == "false" ]]; then
-    init_cache
-fi
-
-# List blobs with sizes in the specified path
-# Query returns: name<TAB>size (one per line)
-if ! BLOBS=$(az storage blob list \
-    --account-name "$ACCOUNT" \
-    --container-name "$CONTAINER" \
-    --prefix "$PATH_PREFIX" \
-    --auth-mode login \
-    --query "[].{name:name, size:properties.contentLength}" \
-    --output tsv 2>&1); then
-    echo "Error listing blobs: $BLOBS" >&2
-    exit 1
-fi
-
-# Parse blob list into arrays
-declare -a BLOB_NAMES=()
-declare -a BLOB_SIZES=()
-TOTAL_SIZE=0
-MAX_SIZE=0
-ALL_SMALL=true
-
-while IFS=$'\t' read -r name size; do
-    [[ -z "$name" ]] && continue
-    BLOB_NAMES+=("$name")
-    BLOB_SIZES+=("$size")
-    TOTAL_SIZE=$((TOTAL_SIZE + size))
-    if [[ $size -gt $MAX_SIZE ]]; then
-        MAX_SIZE=$size
-    fi
-    if [[ $size -ge $SMALL_FILE_THRESHOLD ]]; then
-        ALL_SMALL=false
-    fi
-done <<< "$BLOBS"
-
-TOTAL_FILES=${#BLOB_NAMES[@]}
-
-if [[ $TOTAL_FILES -eq 0 ]]; then
+if [[ -z "$BLOBS" ]]; then
     echo "No files found in path: $PATH_PREFIX" >&2
     exit 0
 fi
 
-# Apply max limit if specified
-if [[ -n "$MAX_FILES" ]] && [[ $MAX_FILES -lt $TOTAL_FILES ]]; then
-    # Recalculate totals for limited set
-    BLOB_NAMES=("${BLOB_NAMES[@]:0:$MAX_FILES}")
-    NEW_SIZES=("${BLOB_SIZES[@]:0:$MAX_FILES}")
-    BLOB_SIZES=("${NEW_SIZES[@]}")
-    
-    TOTAL_SIZE=0
-    MAX_SIZE=0
-    ALL_SMALL=true
-    for size in "${BLOB_SIZES[@]}"; do
-        TOTAL_SIZE=$((TOTAL_SIZE + size))
-        [[ $size -gt $MAX_SIZE ]] && MAX_SIZE=$size
-        [[ $size -ge $SMALL_FILE_THRESHOLD ]] && ALL_SMALL=false
+workdir=$(mktemp -d)
+trap 'rm -rf -- "$workdir"' EXIT
+
+download() {
+    local name=$1 destination=$2
+    mkdir -p -- "${destination%/*}"
+    az storage blob download --account-name "$ACCOUNT" --container-name "$CONTAINER" \
+        --name "$name" --auth-mode login --file "$workdir/$3.part" \
+        --no-progress --only-show-errors --output none || return 1
+    mv -- "$workdir/$3.part" "$destination"
+}
+
+# Download a bounded batch in parallel. Only the parent writes to stdout.
+names=()
+files=()
+pids=()
+flush_batch() {
+    local i pid failed=0
+    for pid in "${pids[@]}"; do
+        wait "$pid" || failed=1
     done
-    
-    echo "Found $TOTAL_FILES files. Streaming first $MAX_FILES ($(numfmt --to=iec $TOTAL_SIZE 2>/dev/null || echo "${TOTAL_SIZE}B"))..." >&2
-    TOTAL_FILES=$MAX_FILES
-else
-    echo "Found $TOTAL_FILES files ($(numfmt --to=iec $TOTAL_SIZE 2>/dev/null || echo "${TOTAL_SIZE}B")). Streaming..." >&2
-fi
+    if ((failed)); then return 1; fi
+    for i in "${!names[@]}"; do
+        BLOBCAT_NAME="${names[i]##*/}" awk '{print ENVIRON["BLOBCAT_NAME"] ":" $0}' < "${files[i]}"
+    done
+    names=()
+    files=()
+    pids=()
+}
 
-# Determine download mode
-USE_CACHE="true"
-[[ "$NO_CACHE" == "true" ]] && USE_CACHE="false"
-
-# Create temp directory for downloads
-TMPDIR=$(mktemp -d)
-trap "rm -rf '$TMPDIR'" EXIT
-
-# Export variables needed by parallel workers
-export CACHE_DIR REGISTRY_FILE ACCOUNT CONTAINER USE_CACHE TMPDIR
-
-if [[ "$ALL_SMALL" == "true" ]] && [[ $TOTAL_FILES -gt 1 ]]; then
-    echo "All files <100KB, using parallel download ($PARALLEL_JOBS workers)..." >&2
-    
-    # Build input for xargs: blob<TAB>size per line
-    for i in "${!BLOB_NAMES[@]}"; do
-        echo -e "${BLOB_NAMES[$i]}\t${BLOB_SIZES[$i]}"
-    done | xargs -P "$PARALLEL_JOBS" -I {} bash -c '
-        IFS=$'"'"'\t'"'"' read -r blob size <<< "{}"
-        download_and_output "$ACCOUNT" "$CONTAINER" "$blob" "$size" "$TMPDIR" "$USE_CACHE"
-    '
-else
-    if [[ "$ALL_SMALL" == "false" ]]; then
-        echo "Large files detected (max $(numfmt --to=iec $MAX_SIZE 2>/dev/null || echo "${MAX_SIZE}B")), using sequential download..." >&2
+count=0
+while IFS=$'\t' read -r name size; do
+    if [[ ! "$size" =~ ^[0-9]+$ ]]; then
+        echo "Error: Invalid blob listing for $name" >&2
+        exit 1
     fi
-    
-    # Sequential download
-    for i in "${!BLOB_NAMES[@]}"; do
-        download_and_output "$ACCOUNT" "$CONTAINER" "${BLOB_NAMES[$i]}" "${BLOB_SIZES[$i]}" "$TMPDIR" "$USE_CACHE"
-    done
-fi
+    if ((size >= SMALL_FILE_THRESHOLD)); then flush_batch; fi
+    index=${#names[@]}
+    path="$CACHE_DIR/blobs/$ACCOUNT/$CONTAINER/$name"
+    if [[ "$NO_CACHE" == true || "/$name/" == */../* || "/$name/" == */./* || "/$name/" == *//* ]]; then
+        path="$workdir/$index"
+    fi
+    if [[ "$path" == "$workdir/$index" || ! -f "$path" ]]; then
+        download "$name" "$path" "$index" &
+        pids+=("$!")
+    fi
+    names+=("$name")
+    files+=("$path")
+    ((++count))
+    if ((size >= SMALL_FILE_THRESHOLD || ${#names[@]} >= PARALLEL_JOBS)); then flush_batch; fi
+    if [[ -n "$MAX_FILES" && $count -ge $MAX_FILES ]]; then break; fi
+done <<< "$BLOBS"
+flush_batch
+echo "Streamed $count files (bash)" >&2

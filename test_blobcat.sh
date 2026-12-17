@@ -15,8 +15,14 @@ GREEN='\033[0;32m'
 NC='\033[0m' # No Color
 
 # Test cache directory (isolated from real cache)
-export BLOBCAT_CACHE_DIR=$(mktemp -d)
-trap "rm -rf '$BLOBCAT_CACHE_DIR'" EXIT
+TEST_DIR=$(mktemp -d) || exit 1
+trap 'rm -rf -- "$TEST_DIR"' EXIT
+export BLOBCAT_CACHE_DIR="$TEST_DIR/cache"
+mkdir "$BLOBCAT_CACHE_DIR"
+# Never use the developer's Azure login in parsing tests.
+printf '#!/bin/bash\nexit 0\n' > "$TEST_DIR/az"
+chmod +x "$TEST_DIR/az"
+export PATH="$TEST_DIR:$PATH" BLOBCAT_BACKEND=bash
 
 # Test helper functions
 pass() {

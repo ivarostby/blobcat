@@ -21,10 +21,34 @@ git clone https://github.com/ivarostby/blobcat.git
 chmod +x blobcat/blobcat
 
 # Optional: add to PATH
-sudo ln -s $(pwd)/blobcat/blobcat /usr/local/bin/blobcat
+sudo ln -s "$PWD/blobcat/blobcat" /usr/local/bin/blobcat
 ```
 
-**Requirements:** Azure CLI installed and logged in (`az login`)
+Both backends use your Azure CLI login. Install the Azure CLI and run `az login`.
+
+### Optional Python backend
+
+By default, blobcat uses Python when available. The Python backend reuses one Azure SDK client across downloads. To enable it in a fresh clone, run these commands from the repository directory.
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+```
+
+No activation is needed. The launcher looks for `.venv/bin/python` beside the script, then uses `python3` on your PATH if there is no local interpreter. If Python, the backend file, or its packages are missing, automatic mode uses Bash and the Azure CLI. You can also copy the `blobcat` shell script on its own.
+
+```bash
+# Require the SDK and report missing dependencies
+blobcat -a mystorageaccount -c lake -p events/ --backend python
+
+# Use only the Azure CLI for this command
+blobcat -a mystorageaccount -c lake -p events/ --backend bash
+
+# Set a preference for future commands in this shell
+export BLOBCAT_BACKEND=bash
+```
+
+`--backend` overrides `BLOBCAT_BACKEND`. Set either to `auto` to restore automatic selection. Authentication and download failures stop the command so a retry cannot duplicate output. The Python backend targets public Azure storage endpoints. Use Bash for other Azure clouds.
 
 ## Usage
 
@@ -55,6 +79,7 @@ blobcat -a <account> -c <container> -p <path> --no-cache
 | `-p` | `--path` | Folder path |
 | `-n` | `--max` | Max files to stream |
 | `-j` | `--jobs` | Parallel download workers (default: 8) |
+| | `--backend` | `auto` (default), `python`, or `bash` |
 | | `--no-cache` | Bypass local cache |
 | | `--cache-info` | Show cache statistics |
 | | `--cache-clean` | Remove all cached files |
@@ -62,14 +87,7 @@ blobcat -a <account> -c <container> -p <path> --no-cache
 
 ## How it works
 
-1. Lists all blobs in the specified path with sizes
-2. Shows pre-flight: `Found 4813 files (1.2G). Streaming first 10...`
-3. If all files are small (<100KB), downloads in parallel
-4. Downloads each file and prefixes every line with the filename
-5. Caches files locally for faster subsequent runs
-6. Outputs to stdout for piping
-
-Status messages go to stderr, content goes to stdout. Your pipes stay clean.
+Blobcat lists blobs matching the path prefix and applies `-n` when listing. The Python backend reads pages on demand. Both backends write complete lines in listing order, prefixed with the filename. A final count and the backend used go to stderr. Only file content with prefixes goes to stdout.
 
 ## Caching
 
@@ -86,11 +104,11 @@ blobcat --cache-clean
 export BLOBCAT_CACHE_DIR=/tmp/blobcat-cache
 ```
 
-The cache uses a simple file-based approach mirroring the blob path structure. Files are cached indefinitely until manually cleaned.
+Both backends share the same cache. Files stay cached until you run `--cache-clean`. If a blob changes under the same name, use `--no-cache` to read the current version without updating the cache.
 
 ## Parallel Downloads
 
-When all files in the query are small (<100KB), blobcat automatically downloads them in parallel using 8 workers (configurable with `-j`):
+Blobcat downloads small files (under 100 KiB) in parallel with up to 8 workers by default. Use `-j` to change the worker count.
 
 ```bash
 # Use 16 parallel workers
@@ -103,7 +121,12 @@ Large files are downloaded sequentially to avoid memory pressure.
 
 | Variable | Description |
 |----------|-------------|
+| `BLOBCAT_BACKEND` | Default backend (`auto`, `python`, or `bash`) |
 | `BLOBCAT_CACHE_DIR` | Override default cache directory (`~/.cache/blobcat`) |
+
+## Tests
+
+Run `./test_blobcat.sh` and `python3 test_backends.py`. Both suites use local fixtures and run without Azure credentials or SDK packages.
 
 ## License
 
